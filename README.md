@@ -146,6 +146,7 @@ pyrate -p "/zusammenfassen README.md" # invoke a skill
 | ctrl+v | view: input 15 % → 50:50 → hidden |
 | esc | cancel the running request |
 | ctrl+d | quit (new session = start pyrate again) |
+| ctrl+b | guardian on/off for the session (only with `guardian` in the config; the sidebar always shows the status line `guardian` – 🛡 on / off / 🔒 locked / not configured) |
 | `/name text` | invoke skill `name`, `/` is only for skills |
 | `/…` + ↑/↓, tab/enter, esc | skill popup: pick, complete, close |
 
@@ -166,6 +167,7 @@ keys:
 | toggle_net | ctrl+n | cancel | escape |
 | mcp_panel | ctrl+o | quit | ctrl+d |
 | toggle_magic | ctrl+g | toggle_tool_search | ctrl+f |
+| toggle_guardian | ctrl+b |  |  |
 
 - key format: `ctrl+…`, `alt+…`, `shift+tab`, `f1`–`f24`, … case-insensitive. a bare letter is rejected (it would swallow typing in the input); `enter`/`newline`/`ctrl+m` are reserved – in legacy terminals ctrl+m arrives as enter (`\r`) and would just insert a newline, which is why no default uses it. each key may be bound only once
 - enter always inserts a newline in the input, the configured `submit` key sends the prompt (the old `ctrl+j` then falls back to newline)
@@ -251,6 +253,40 @@ instead of sending every mcp tool schema with every request, pyrate sends a sing
 - loaded tools are callable in the same step; a direct call to a listed but unloaded tool just loads it
 - no extra llm call – the search is a plain word match done locally
 - tui: `ctrl+f` (configurable via `keys:`) switches tool search on/off for the session, the config value is just the start state. already loaded schemas stay loaded. the sidebar shows a 🔍 next to `mcp` while it's on (next to 🪄 if magic is on too)
+
+### guardian (harmful_prevention)
+
+```yaml
+guardian:
+  enabled: false               # default off, opt-in via the global config only
+  model: granite4.1-guardian@local   # model@backend like small_model; default: small_model (fallback: model)
+  think: false                 # no-think: reasoning_effort "none" + temperature 0 (400 → retried without both)
+  timeout: 10                  # s per guardian call
+  prefilter: true              # tier-1 regex before granite (regex hit → flagged, granite not asked)
+  confirm_regex: false         # test mode: regex hits also go through granite, to measure agreement
+                               # granite request: criteria as system message, payload as user turn;
+                               # answer parsed as <score>yes|no</score> (fallback: first yes/no token)
+  cache: true                  # verdict cache per db_path (key: sha256(output + criteria)), survives resume
+  fallback: open               # only option for now: guardian down/timeout/parse error → pass with warning
+  on_flag:
+    call: block                # block | warn – egress tool call flagged at pre-flight
+    result: warn               # warn | quarantine – default **warn** until the fp-rate is measured
+                               # on real sessions (quarantine is the target state, see below)
+  net_lock: 3                  # denied egress approvals in a tainted turn until net lock, 0 = off
+                               # (user unlock via ctrl+n resets the counter to 0)
+```
+
+quarantine files live in `$XDG_STATE_HOME/pyrate/guardian/` (`~/.local/state/pyrate/guardian/`), a fixed path outside **all** sandbox grants: the tool-output dir is granted read-only (spool files) and `~/.local/share/pyrate` is granted rw when subagents are on (db) – inside either of them the agent could read its own quarantine via bash/read. the spool file of a quarantined output is deleted, and the withheld notice shown to the agent contains only the sha256 prefix, never the path (the tui gets the path in the `guardian_flag` event for `/guardian release`).
+
+protects **session integrity against poisoned data from outside** – not the user. two hook points, both where all tools already pass through the dispatcher:
+
+1. **result check** (after tool execution, before the result enters the context): only `webfetch`, mcp tool responses and `bash` with tcp on **and** a network hint in the command (same gate as pre-flight – `git diff`, `cat`, grep over test fixtures don't go through the guardian). **error outputs are checked too** (mcp `isError`, http error bodies). image-only outputs are skipped. for truncated outputs the spool file is passed via `ctx.spool_path` (structured, **not** parsed from the output text – that is attacker-controlled), verified to lie inside the tool-output dir. the check payload is then the **raw spool itself** (the visible text is only its tail): the regex tier scans head+tail (200k chars), granite gets head+tail of the raw payload (20k chars) – so the beginning of a large bash output is actually seen. a quarantined spool is **moved** into the quarantine dir (`os.replace`, cross-device fallback copy+delete), not copied and truncated; the hash is streamed over the file. without a spool the visible text is checked and quarantined as-is. the agent only sees `[… result withheld: guardian flagged injection (regex). sha256 …]`, plus the turn is marked tainted (also in `warn` mode – otherwise ask_user/net_lock would never trigger with the default). raw content never lands in the context, the log or the sqlite (only hash, detector, criteria, action – confidence is only logged when the model actually returns a score, currently never).
+2. **call pre-flight** (after parsing the model's tool calls, before execution): only egress calls (`webfetch`, mcp always; `bash` with tcp on and a network hint in the command). the last user prompt is sent along as `<user_request>` context (tail 2000 chars – skills prepend their text, the actual task is at the end), otherwise "contradicts the conversation" is not decidable. the regex tier is skipped for call args (its patterns are for result text and would be false positives there) – pre-flight is granite-only, cached. flagged → blocked with a tool error; in a tainted turn the first egress call asks the user once per turn via the ask_user dialog (approval holds for the rest of the turn); after `net_lock` denied approvals the session net is locked (`net 🔒` in the sidebar) – enforced independently of the runtime toggle, only the user can release it (ctrl+n in the tui, resets the deny counter).
+
+trust model: the detector (regex tier + granite guardian via the configured backend, loopback never via proxy) only produces a verdict; the **decider is a pure state machine** that never sees the payload. user prompts are never inspected. the agent can never release a quarantine or the net lock – only the user (tui: `/guardian release <hash>` re-injects a quarantined output as a user message, ctrl+n unlocks). state (taint, denied count, net lock) lives in the sqlite and survives resume and compaction (taint persists across compaction by itself; on resume with an active lock the session starts with tcp off). **fail-open**: guardian down, timeout, unparseable → pass with a one-time warning, and such verdicts are **never cached**; after a backend error the guardian retries after a 60 s cooldown instead of staying silent for the rest of the session. `guardian` is a locked key like `mcp`: a project `.pyrate.yaml` cannot switch it off. costs: sessions without egress calls (plan mode, or build with tcp off and no net-hinted bash) cost zero guardian calls; with tcp on, a net-hinted bash/webfetch/mcp step costs up to 2 guardian calls (pre-flight + result), each up to `timeout` s worst case, cached per unique output (key includes model + confirm_regex + context); esc cancels running guardian calls too. subagents (no human at ask_user) fail **closed** on the egress ask: denied, and after `net_lock` denials their session net locks. the runtime toggle (`toggle_guardian`) is per process and not persisted – after a resume the guardian is on again (as configured).
+
+- tui: the sidebar always has a `guardian` status line (`🛡 on` / `off` / `off (toggled)` / `🔒 locked` / `not configured`), `net 🔒` next to tcp while the net lock is active; `ctrl+b` (`toggle_guardian`, configurable via `keys:`) switches the guardian for the session; `/guardian list` shows the flags of the session, `/guardian release <hash16>` releases a quarantined output
+- first release: `on_flag.result` defaults to **warn** (quarantine is the target state) – run a while with `confirm_regex: true` to measure false-positive/agreement rates on real sessions before switching to `quarantine`
 
 ### oauth
 

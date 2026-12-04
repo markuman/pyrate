@@ -58,6 +58,8 @@ def cmd_models(cfg):
         roles[cfg.compact_model] = (roles.get(cfg.compact_model, "") + " compact").strip()
     if cfg.mcp_magic:
         roles[cfg.mcp_magic] = (roles.get(cfg.mcp_magic, "") + " magic").strip()
+    if cfg.guardian.enabled and cfg.guardian.model:
+        roles[cfg.guardian.model] = (roles.get(cfg.guardian.model, "") + " guardian").strip()
     ids = cfg.model_ids()
     ids += [r for r in roles if r not in ids]  # small/compact may be unlisted
     width = max(len(i) for i in ids)

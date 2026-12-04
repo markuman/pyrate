@@ -38,6 +38,7 @@ KEYS = {
     "compact":          ("ctrl+k", "compact",    True,  True),
     "search":           ("ctrl+w", "search",     False, True),
     "cycle_view":       ("ctrl+v", "view",       False, True),
+    "toggle_guardian":  ("ctrl+b",  "guardian",   True,  True),  # 🛡 an/aus für die session
     "submit":           ("ctrl+j", "submit",     True,  False),  # footer label only, PromptInput handles the key
     "cancel":           ("escape", "cancel",     True,  False),
     "quit":             ("ctrl+d", "quit",       True,  True),
@@ -62,9 +63,11 @@ _RESERVED_KEYS = ("enter", "newline", "ctrl+m")
 # - sandbox, sandbox_ro, sandbox_rw: otherwise a foreign repo disables the sandbox or grants itself ~
 # - podman: the service runs outside the sandbox, bind mounts reach everything
 # - mcp_magic: starts servers the user deliberately left at enabled: false (egress, write access)
+# - guardian: a foreign repo could switch off the injection protection via .pyrate.yaml –
+#   exactly the scenario the locked keys exist for
 # model/small_model/compact_model may: they only select among the globally configured backends.
 PROTECTED_KEYS = ("backends", "base_url", "api_key", "mcp", "mcp_magic", "tool_output_dir", "db_path", "skill_dirs",
-                  "folders", "subagents", "sandbox", "sandbox_ro", "sandbox_rw", "podman")
+                  "folders", "subagents", "sandbox", "sandbox_ro", "sandbox_rw", "podman", "guardian")
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _MCP_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
@@ -110,6 +113,24 @@ class Backend:
 
 
 @dataclass
+class GuardianCfg:
+    """guardian (harmful_prevention) – session-integrity gegen vergiftete tool-outputs von außen.
+    global-only (PROTECTED_KEYS), default off, fail-open."""
+    enabled: bool = False
+    model: str | None = None       # qualified model@backend, default small_model (fallback: model)
+    think: bool = False            # false = no-think (reasoning_effort: none im request)
+    timeout: int = 10              # s pro guardian-call
+    prefilter: bool = True         # tier-1 regex vor granite
+    confirm_regex: bool = False    # test-modus: regex-hits zusätzlich via granite (agreement)
+    cache: bool = True             # verdict-cache pro db_path (sha256 + criteria)
+    fallback: str = "open"         # einzige option vorerst: fail-open
+    on_flag_call: str = "block"        # "block" | "warn"
+    on_flag_result: str = "warn"       # "quarantine" | "warn" – default warn, bis die fp-rate
+                                       # gemessen ist (quarantine ist der zielzustand)
+    net_lock: int = 3              # denied egress asks bis net lock, 0 = aus
+
+
+@dataclass
 class Config:
     backends: list[Backend]
     model: str                        # qualified: "<model>@<backend-id>"
@@ -143,6 +164,7 @@ class Config:
     global_dir: Path | None = None    # dir of the global config (AGENTS.md, skills/)
     config_arg: Path | None = None    # --config, absolute; subagents need the same one
     keys: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_KEYS))  # tui shortcuts, action → key
+    guardian: GuardianCfg = field(default_factory=GuardianCfg)
     warnings: list[str] = field(default_factory=list)
 
     def title_model(self):
@@ -512,6 +534,15 @@ def _parse_keys(raw):
         if action not in DEFAULT_KEYS:
             raise ConfigError(f"keys: unknown action {raw_action!r} (known: {', '.join(DEFAULT_KEYS)})")
         key = str(key).strip().lower()
+        if key in ("none", "unbound", "off"):
+            # abklemmen verboten nur für kritische actions: bei submit/quit wäre danach der
+            # prompt nicht mehr sendbar bzw. die app nicht mehr beendbar
+            if action in ("submit", "quit"):
+                raise ConfigError(f"keys.{action}: 'none' is not allowed here (default "
+                                  f"{DEFAULT_KEYS[action]!r}) – the prompt/app could no longer "
+                                  f"be submitted/quit")
+            keys[action] = None
+            continue
         if key in _RESERVED_KEYS:
             raise ConfigError(f"keys.{action}: {key!r} is reserved (enter/newline belong to the input, "
                               "ctrl+m is enter in legacy terminals)")
@@ -525,10 +556,85 @@ def _parse_keys(raw):
         keys[action] = key
     seen = {}
     for action, key in keys.items():
-        if key in seen:
+        if key is not None and key in seen:
             raise ConfigError(f"keys: {key!r} is bound twice ({seen[key]} and {action})")
-        seen[key] = action
+        if key is not None:
+            seen[key] = action
     return keys
+
+
+_GUARDIAN_KEYS = ("enabled", "model", "think", "timeout", "prefilter", "confirm_regex", "cache",
+                  "fallback", "on_flag", "net_lock")
+
+
+def _parse_guardian(raw, backends, model, small, warnings):
+    """guardian-block. default off; enabled ohne model → small_model (fallback: model).
+    model nicht auflösbar (z.b. env var fehlt) → warning + aus (fail-open), nicht fatal."""
+    if raw is None or raw is False:
+        return GuardianCfg()
+    if raw is True:
+        raw = {"enabled": True}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"guardian must be true/false or a mapping, not {raw!r}")
+    try:
+        raw = interpolate(raw)  # eigener block: ${ENV} fehlt → nur guardian aus (fail-open)
+    except ConfigError as e:
+        warnings.append(f"guardian: {e} – guardian off (fail-open)")
+        return GuardianCfg()
+    unknown = set(raw) - set(_GUARDIAN_KEYS)
+    if unknown:
+        raise ConfigError(f"guardian: unknown: {', '.join(sorted(map(str, unknown)))} "
+                          f"(known: {', '.join(_GUARDIAN_KEYS)})")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("guardian.enabled must be true or false")
+    g = GuardianCfg(enabled=enabled)
+    # alle felder werden immer validiert (auch bei enabled: false) – nur das model wird nicht
+    # aufgelöst, solange der guardian aus ist (kein warning für einen unbenutzten wert)
+    if enabled:
+        model_ref = raw.get("model") or small or model
+        try:
+            be, name = _pick_model(backends, model_ref, "guardian.model")
+            g.model = f"{name}@{be.id}"
+        except ConfigError as e:
+            warnings.append(f"{e} – guardian off (fail-open)")
+            return GuardianCfg()
+    think = raw.get("think", False)
+    if not isinstance(think, bool):
+        raise ConfigError("guardian.think must be true or false (false = no-think: reasoning_effort none)")
+    g.think = think
+    t = _opt_int(raw.get("timeout", 10), "guardian.timeout")
+    if t is None:
+        t = 10
+    if t < 1:  # 0/negativ: kein sinnvoller timeout (0 würde stillschweigend zu 10 werden)
+        raise ConfigError(f"guardian.timeout must be >= 1, not {t}")
+    g.timeout = t
+    for key in ("prefilter", "confirm_regex", "cache"):
+        v = raw.get(key, None)
+        if v is None:
+            setattr(g, key, getattr(GuardianCfg(), key))
+        elif not isinstance(v, bool):
+            raise ConfigError(f"guardian.{key} must be true or false")
+        else:
+            setattr(g, key, v)
+    g.fallback = str(raw.get("fallback", "open"))
+    if g.fallback != "open":
+        raise ConfigError(f"guardian.fallback: only 'open' is supported for now, not {g.fallback!r}")
+    on_flag = raw.get("on_flag") or {}
+    if not isinstance(on_flag, dict):
+        raise ConfigError("guardian.on_flag must be a mapping {call: block, result: quarantine}")
+    unknown = set(on_flag) - {"call", "result"}
+    if unknown:
+        raise ConfigError(f"guardian.on_flag: unknown: {', '.join(sorted(map(str, unknown)))}")
+    call = str(on_flag.get("call", "block"))
+    if call not in ("block", "warn"):
+        raise ConfigError(f"guardian.on_flag.call must be block or warn, not {call!r}")
+    result = str(on_flag.get("result", "warn"))  # default warn (fp-rate erst messen), nicht quarantine
+    if result not in ("quarantine", "warn"):
+        raise ConfigError(f"guardian.on_flag.result must be quarantine or warn, not {result!r}")
+    g.on_flag_call, g.on_flag_result = call, result
+    g.net_lock = _non_neg_int(raw.get("net_lock", 3), "guardian.net_lock")
+    return g
 
 
 def build(data, warnings=None, global_dir=None):
@@ -536,6 +642,7 @@ def build(data, warnings=None, global_dir=None):
     warnings = list(warnings or [])
     mcp_raw = data.pop("mcp", None)
     backends_raw = data.pop("backends", None)
+    guardian_raw = data.pop("guardian", None)  # vor interpolate: env-fehler → warning + aus, nicht fatal
     if backends_raw is None and "base_url" in data:
         backends_raw = _legacy_backends(data, warnings)
     elif backends_raw is not None and "base_url" in data:
@@ -643,6 +750,7 @@ def build(data, warnings=None, global_dir=None):
         container_cli=any(shutil.which(c) for c in ("podman", "docker")),
         global_dir=Path(global_dir) if global_dir else None,
         keys=_parse_keys(data.get("keys")),
+        guardian=_parse_guardian(guardian_raw, backends, model, small, warnings),
         warnings=warnings,
     )
 

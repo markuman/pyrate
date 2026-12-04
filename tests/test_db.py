@@ -7,7 +7,7 @@ from pyrate.db import DB, repair
 
 def test_migration_sets_version(tmp_path):
     d = DB(tmp_path / "x.db")
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 3
     assert d.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     d.close()
     DB(tmp_path / "x.db").close()  # zweites oeffnen migriert nicht nochmal

@@ -14,6 +14,7 @@ from . import images as images_mod  # alias: run(prompt, images=…) would other
 from .compact import CompactError, estimate
 from .config import ConfigError
 from .db import DEFAULT_PATH, repair
+from .guardian import NET_HINT_RE, Action, Guardian
 from .sandbox import SYSTEM_RO, SYSTEM_RW, SYSTEM_SOCK, Sandbox
 
 # curl/wget in the bash tool rotate through these (round robin per bash step, via $CURL_HOME/.curlrc
@@ -269,6 +270,13 @@ class Agent:
         self.context_warnings = []
         self.sandbox = self.make_sandbox() if cfg.sandbox else None
         self.reload_context()
+        # guardian (harmful_prevention): default aus (config), fail-open. state lebt in der db
+        self.guardian = Guardian(cfg, db, session_id=session_id, ask_user=ask_user,
+                                 output_dir=cfg.tool_output_dir or tools.default_output_dir()
+                                 ) if cfg.guardian.enabled else None
+        self._last_prompt = ""
+        if self.guardian is not None and self.guardian.state.net_locked:
+            self.net = False  # resume mit net lock: net und lock dürfen sich nicht widersprechen
         self.model = cfg.model
         if model:
             # e.g. from an old session: unqualified or backend gone meanwhile
@@ -453,6 +461,8 @@ class Agent:
                 raise CompactError("nothing to compact, the history fits entirely into the keep budget")
             cut = len(active)  # explicitly requested: then summarize everything
         old = active[:cut]
+        # guardian-taint bei compaction: nichts zu tun – turn_tainted persistiert in
+        # guardian_state und überlebt compaction von selbst (on_user_message setzt pro turn zurück)
         model = self.cfg.compact_model or self.model
         before = self.current_tokens()
         emit({"type": "compact_start", "reason": reason, "tokens": before})
@@ -479,6 +489,24 @@ class Agent:
         emit({"type": "compact_done", "reason": reason, "before": before, "after": self.estimated_tokens(),
               "summary": summary, "summarized": cut, "kept": len(active) - cut})
         return data
+
+    def release_quarantine(self, hash16):
+        """user-autorisierung (tui /guardian release <hash>): quarantine-content wird als
+        user-message nachgereicht (merge_user_turns zieht sie mit dem nächsten prompt zusammen) –
+        NICHT als tool-message: nach einer assistant-message ohne tool_calls antworten strict
+        backends sonst mit 400. guardian zieht sich für diesen turn zurück."""
+        if self.guardian is None or not self.session_id:
+            return False
+        text, row = self.guardian.release(hash16)
+        if text is None:
+            return False
+        tool = (row or {}).get("tool") or "guardian"
+        content = (f"[guardian release {str(hash16)[:16]} – user-authorized output of {tool}, "
+                   f"previously quarantined as untrusted]:\n{text}")
+        self.messages.append({"role": "user", "content": content})
+        self.db.add_message(self.session_id, "user", self.mode, [("text", {"text": content})])
+        self.guardian.mark_released(hash16)  # nur audit-log (state setzt der nächste turn zurück)
+        return True
 
     def run_compact(self, on_event=None, cancel=None):
         """manual /compact. errors go out as events, like in run()."""
@@ -645,6 +673,13 @@ class Agent:
         if images:
             parts += [("image", im) for im in images]
         self.db.add_message(self.session_id, "user", self.mode, parts)
+        self._last_prompt = prompt  # kontext für das guardian-call-kriterium
+        if self.guardian is not None:
+            self.guardian.session_id = self.session_id  # erst nach ensure_session gesetzt
+            self.guardian.detector.session_id = self.session_id  # llm.complete(session=…) fürs logging
+            self.guardian.detector.cancel = cancel  # esc bricht auch guardian-calls ab
+            self.guardian.emit = emit
+            self.guardian.on_user_message()  # neuer turn: turn-scope zurücksetzen
 
         try:
             self.route_mcp(prompt, emit, cancel)  # vor dem loop: pro user-message einmal
@@ -742,15 +777,45 @@ class Agent:
             args = None
             ok, result = False, f"error: arguments are not valid json ({e}): {raw[:500]}"
         emit({"type": "tool_start", "id": call["id"], "name": name, "args": args if args is not None else raw})
+        flag = None
         if args is not None:
             if SEARCH_TOOL in allowed and name in extra and name not in allowed:
                 # direkter call auf ein ungeladenes mcp tool (name aus dem manifest): laden statt
                 # fehler. toolset() entscheidet weiter über den modus (plan = nur readonly)
                 self.loaded_tools.add(name)
                 allowed = self.toolset()[0]
-            ok, result = tools.run(name, args, ctx, allowed, extra)
+            # guardian hook 1: call pre-flight (nur egress-calls: webfetch/mcp/bash-mit-netz)
+            blocked = None
+            net_hint = name != "bash" or bool(NET_HINT_RE.search(raw))
+            if self.guardian is not None:
+                blocked = self.guardian.check_call(name, args, net_on=self.net,
+                                                   context=self._last_prompt)
+                if blocked is not None:
+                    action, err = blocked
+                    if action == Action.NET_LOCK:
+                        # session net aus (äquivalent zu auto-ctrl+n); nur der user kann unlocken
+                        self.net = False
+                        ctx.net = False
+                        emit({"type": "warning", "warning": "guardian: net locked (too many denied "
+                                                             "egress approvals) – unlock in the tui (ctrl+n)"})
+                    ok, result = False, err
+            if blocked is None:
+                ctx.spool_path = None  # pro call: spool-file dieser ausführung (sonst vom letzten call)
+                ok, result = tools.run(name, args, ctx, allowed, extra)
+                # guardian hook 2: result check (nur webfetch/mcp/bash-mit-netz+net-hint, nie
+                # image-only) – AUCH bei fehler-outputs (ok=False): mcp isError/http-fehlerbody
+                # schiebt seinen text sonst ungeprüft in den kontext. spool-path kommt strukturiert
+                # über ctx (nicht aus dem output-text geparst – den kontrolliert der angreifer)
+                if self.guardian is not None:
+                    result, flag = self.guardian.check_result(name, result, net_on=self.net,
+                                                              tool_call_id=call["id"],
+                                                              net_hint=net_hint,
+                                                              spool_path=ctx.spool_path)
         emit({"type": "tool_end", "id": call["id"], "name": name, "ok": ok, "result": result})
-        return {"tool_call_id": call["id"], "name": name, "content": result, "ok": ok}
+        r = {"tool_call_id": call["id"], "name": name, "content": result, "ok": ok}
+        if flag:
+            r["guardian"] = flag  # taint-marker als part an die message (db + compaction)
+        return r
 
     def _store_assistant(self, message):
         self.messages.append(message)
@@ -770,6 +835,10 @@ class Agent:
     def _store_results(self, results):
         if not results:
             return
+        parts = []
         for r in results:
             self.messages.append({"role": "tool", "tool_call_id": r["tool_call_id"], "content": r["content"]})
-        self.db.add_message(self.session_id, "tool", self.mode, [("tool_result", r) for r in results])
+            parts.append(("tool_result", r))
+            if r.get("guardian"):  # taint-marker: überlebt resume, compaction liest ihn mit
+                parts.append(("guardian", r["guardian"]))
+        self.db.add_message(self.session_id, "tool", self.mode, parts)

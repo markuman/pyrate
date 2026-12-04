@@ -47,6 +47,40 @@ MIGRATIONS = [
     """
     ALTER TABLE sessions ADD COLUMN parent_id TEXT;
     """,
+    # v3: guardian (harmful_prevention) – state pro session, flags (nie payload!), verdict-cache
+    """
+    CREATE TABLE guardian_state (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        turn_tainted INTEGER NOT NULL DEFAULT 0,
+        egress_denied INTEGER NOT NULL DEFAULT 0,
+        net_locked INTEGER NOT NULL DEFAULT 0,
+        egress_approved_turn INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE guardian_flags (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        tool TEXT NOT NULL,
+        source TEXT NOT NULL,
+        detector TEXT NOT NULL,
+        criteria TEXT NOT NULL,
+        confidence REAL,
+        output_hash TEXT,
+        action TEXT NOT NULL,
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX guardian_flags_session ON guardian_flags(session_id, id);
+    CREATE TABLE guardian_cache (
+        output_hash TEXT NOT NULL,
+        criteria TEXT NOT NULL,
+        flag INTEGER NOT NULL,
+        detector TEXT NOT NULL,
+        criteria_label TEXT NOT NULL,
+        confidence REAL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (output_hash, criteria)
+    );
+    """,
 ]
 
 
@@ -200,6 +234,79 @@ class DB:
         if data:
             msgs.insert(0, {"role": "user", "content": data["content"]})
         return msgs
+
+    # ------------------------------------------------------------ guardian
+
+    def guardian_get_state(self, sid):
+        with self.lock:
+            row = self.conn.execute("SELECT * FROM guardian_state WHERE session_id = ?", (sid,)).fetchone()
+        return dict(row) if row else None
+
+    def guardian_save_state(self, sid, st):
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO guardian_state (session_id, turn_tainted, egress_denied, net_locked, "
+                "egress_approved_turn, updated_at) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(session_id) DO UPDATE SET turn_tainted=excluded.turn_tainted, "
+                "egress_denied=excluded.egress_denied, net_locked=excluded.net_locked, "
+                "egress_approved_turn=excluded.egress_approved_turn, updated_at=excluded.updated_at",
+                (sid, int(st.turn_tainted), int(st.egress_denied), int(st.net_locked),
+                 int(st.egress_approved_turn), time.time()),
+            )
+
+    def guardian_log_flag(self, sid, tool, source, detector, criteria, confidence, output_hash, action):
+        """nie payload – nur hash + metadata. content liegt ggf. als quarantine-file."""
+        with self.lock:
+            self.conn.execute(
+                "INSERT INTO guardian_flags (session_id, tool, source, detector, criteria, "
+                "confidence, output_hash, action, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (sid, tool, source, detector, criteria, confidence, output_hash, action,
+                 time.time()),
+            )
+
+    def guardian_flag_by_hash(self, sid, hash16):
+        """neuester flag mit diesem output-hash-prefix (für /guardian release).
+        kein LIKE mit user-input ('%' matcht alles) → substr-gleichheit auf die länge des prefix."""
+        h = str(hash16 or "").strip().lower()
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT * FROM guardian_flags WHERE session_id = ? AND substr(output_hash, 1, ?) = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (sid, len(h), h),
+            ).fetchone()
+        return row
+
+    def guardian_list_flags(self, sid, action=None, limit=50):
+        q = "SELECT * FROM guardian_flags WHERE session_id = ?"
+        args = [sid]
+        if action:
+            q += " AND action = ?"
+            args.append(action)
+        q += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self.lock:
+            return [dict(r) for r in self.conn.execute(q, args)]
+
+    def guardian_cache_get(self, output_hash, criteria):
+        with self.lock:
+            return self.conn.execute(
+                "SELECT flag, detector, criteria_label, confidence FROM guardian_cache "
+                "WHERE output_hash = ? AND criteria = ?",
+                (output_hash, criteria),
+            ).fetchone()
+
+    def guardian_cache_set(self, output_hash, criteria, verdict):
+        now = time.time()
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO guardian_cache (output_hash, criteria, flag, detector, "
+                "criteria_label, confidence, created_at) VALUES (?,?,?,?,?,?,?)",
+                (output_hash, criteria, int(verdict.flag), verdict.detector, verdict.criteria,
+                 verdict.confidence, now),
+            )
+            # eviction: cache wächst nicht ewig (nur hashes, 30 tage aufbewahrung)
+            self.conn.execute("DELETE FROM guardian_cache WHERE created_at < ?",
+                              (now - 30 * 86400,))
 
     # ------------------------------------------------------------ search
 

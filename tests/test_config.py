@@ -328,3 +328,31 @@ def test_mcp_cwd_must_be_string():
         config.build({**base, "mcp": {"x": {"command": "true", "cwd": 42}}})
     cfg = config.build({**base, "mcp": {"x": {"command": "true", "cwd": "~/proj"}}})
     assert cfg.mcp[0].cwd == str(Path("~/proj").expanduser())
+
+
+def test_pyproject_packages_find_covers_all_subpackages():
+    """regression: packages = ["pyrate"] ließ pyrate.guardian aus dem install/wheel fallen
+    (ModuleNotFoundError in der installierten kopie). alle paket-dir mit __init__.py müssen
+    vom packages.find-include erfasst sein."""
+    import tomllib
+    root = Path(__file__).resolve().parent.parent
+    data = tomllib.loads((root / "pyproject.toml").read_text())
+    setuptools = data["tool"]["setuptools"]
+    assert isinstance(setuptools.get("packages"), dict) and "find" in setuptools["packages"], \
+        "packages.find fehlt (feste liste lässt subpackages aus dem install fallen)"
+    include = setuptools["packages"]["find"]["include"]
+    import fnmatch
+    for init in (root / "pyrate").rglob("__init__.py"):
+        pkg = init.parent.relative_to(root).as_posix()
+        assert any(fnmatch.fnmatchcase(pkg, pat) for pat in include), f"paket {pkg} nicht im find-include {include}"
+
+
+def test_toggle_guardian_default_key():
+    """toggle_guardian hat einen default-key (ctrl+b), ist aber per keys: umbelegbar/abklemmbar."""
+    assert config.DEFAULT_KEYS["toggle_guardian"] == "ctrl+b"
+    cfg = config.build({"backends": [{"base_url": "http://127.0.0.1:9/v1", "models": ["m"]}],
+                        "model": "m", "keys": {"toggle_guardian": "f7"}})
+    assert cfg.keys["toggle_guardian"] == "f7"
+    cfg = config.build({"backends": [{"base_url": "http://127.0.0.1:9/v1", "models": ["m"]}],
+                        "model": "m", "keys": {"toggle_guardian": "none"}})
+    assert cfg.keys["toggle_guardian"] is None

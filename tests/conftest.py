@@ -21,6 +21,7 @@ def _isolated_data_home(tmp_path, tmp_path_factory, monkeypatch):
     ~/.config/pyrate (AGENTS.md, skills, mcp) sickert nicht in tests."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))  # guardian-quarantine landet nie im echten ~/.local/state
     # subagent-slots nicht im echten runtime-dir; und tests, die selbst in einem pyrate-bash
     # laufen (dog-fooding), sollen sich nicht for subagents halten
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path_factory.mktemp("xdg-run")))  # nicht in tmp_path, das listen tests

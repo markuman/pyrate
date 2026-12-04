@@ -45,6 +45,10 @@ class ToolContext:
     sandbox: object = None     # sandbox.Sandbox or None = no path boundaries
     readonly: bool = False     # plan mode: bash may only write in sandbox.scratch
     net: bool = True           # False: no tcp at all (plan mode default, --no-net)
+    spool_path: object = None  # set by t_bash/limit_text: file with the FULL output of this call
+                               # (the visible text only has the tail + hint). guardian uses it to
+                               # check head+tail and to delete it on quarantine – NOT parsed from
+                               # the output text (an attacker controls that)
 
 
 # ---------------------------------------------------------------- full text on disk
@@ -133,6 +137,7 @@ def limit_text(ctx, text, kind):
         path, fh = _spool_open(ctx, kind)
         with fh:
             fh.write(text.encode("utf-8", "replace")[:SPOOL_CAP])
+        ctx.spool_path = path  # structured channel, not parsed from the hint line
         where = f"full output: {path}"
     except OSError as e:
         where = f"full text not saved: {e}"
@@ -730,6 +735,8 @@ def t_bash(ctx, command, timeout=None):
         if cap.thread.is_alive():
             # … no eof: a background process is holding the output open
             note += "\n[background process holds stdout/stderr open, further output is not read]"
+        if cap.spool_path is not None:
+            ctx.spool_path = cap.spool_path  # full output on disk (structured, not from the hint)
         if cap.stop():
             os.close(r)
         # otherwise better to leak the fd than to free it under a still-reading thread

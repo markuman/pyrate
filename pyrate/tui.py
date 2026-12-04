@@ -457,7 +457,7 @@ class PyrateApp(App):
     # die taste selbst behandelt PromptInput.
     BINDINGS = [
         Binding(key, "noop" if action == "submit" else action, label, show=show, priority=prio)
-        for action, (key, label, show, prio) in config.KEYS.items()
+        for action, (key, label, show, prio) in config.KEYS.items() if key is not None
     ]
 
     def __init__(self, cfg, db, cwd, session=None, args=None, mcp=None, tmp=None, pod=None):
@@ -505,10 +505,12 @@ class PyrateApp(App):
             if key == dflt:
                 continue
             bound = "noop" if action == "submit" else action
-            if dflt in km:  # nur unser default-binding dieser action entfernen (app-defaults wie ctrl+q bleiben)
+            if dflt is not None and dflt in km:  # nur unser default-binding dieser action entfernen (app-defaults wie ctrl+q bleiben)
                 km[dflt] = [b for b in km[dflt] if b.action != bound]
                 if not km[dflt]:
                     del km[dflt]
+            if key is None:  # per `keys: {action: none}` abgeklemmt
+                continue
             km[key] = [*km.get(key, []), Binding(key, bound, label, show=show, priority=prio)]  # kopieren: listen sind shared mit _merged_bindings
 
     def _new_agent(self, session):
@@ -629,6 +631,18 @@ class PyrateApp(App):
         # lupe, solange mcp_tool_search an ist (config-default, toggle_tool_search schaltet um)
         mcp_head = "[b]mcp[/]" + (" 🪄" if self.cfg.mcp_magic and self.agent.magic else "") \
             + (" 🔍" if self.agent.tool_search else "")
+        # guardian-status IMMER zeigen (auch ohne mcp/configured) – sonst sieht man nicht, dass er aus ist
+        g = self.agent.guardian
+        if g is None:
+            g_line = "[dim]not configured[/]"
+        elif g.state.net_locked:
+            g_line = "[red]🔒 locked[/] [dim](unlock: ctrl+n)[/]"  # lock gewinnt über toggle-anzeige
+        elif g.active:
+            g_line = "[green]🛡 on[/]"
+        elif g.runtime_off:
+            g_line = "[dim]off (toggled)[/]"
+        else:
+            g_line = "[dim]off[/]"
         if self.active_tool:
             status = f"[yellow]⋯[/] {esc(self.active_tool)}"
         elif self.busy:
@@ -653,7 +667,10 @@ class PyrateApp(App):
             f"[b]{'effort':<10}[/]{esc(a.effort)}",
             f"[b]{'subagents':<10}[/]{a.subagents if a.subagents else '[dim]off[/]'}"
             f"{' [dim](build only)[/]' if a.subagents and a.mode == 'plan' else ''}",
-            f"[b]{'tcp':<10}[/]{'[green]on[/]' if a.net else '[dim]off[/]'} [dim](ctrl+n)[/]",
+            f"[b]{'tcp':<10}[/]{'[green]on[/]' if a.net else '[dim]off[/]'}"
+            + (" [red]🔒[/]" if g is not None and g.state.net_locked else "")
+            + " [dim](ctrl+n)[/]",
+            f"[b]{'guardian':<10}[/]{g_line} [dim](ctrl+b)[/]",
             f"[b]{'steps':<10}[/]{steps}",
             "",
             "[b]context[/]",
@@ -798,7 +815,7 @@ class PyrateApp(App):
             return False  # without mcp_magic in the config: key out of the footer
         if action == "toggle_tool_search" and self.mcp is None:
             return False  # without mcp server: key out of the footer
-        return True
+        return True  # toggle_guardian bleibt sichtbar auch ohne config (notify sagt dann "not configured")
 
     def action_mcp_panel(self):
         if isinstance(self.screen, ModalScreen) or self.mcp is None:
@@ -829,12 +846,37 @@ class PyrateApp(App):
         self.refresh_sidebar()
 
     def action_toggle_net(self):
-        """tcp on/off, in plan and build mode. default per mode: plan off, build on."""
+        """tcp on/off, in plan and build mode. default per mode: plan off, build on.
+        guardian net lock: ctrl+n hier ist der user-unlock (einzige stelle, die ihn löst)."""
         if isinstance(self.screen, ModalScreen):
             return
         a = self.agent
+        if a.guardian is not None and a.guardian.state.net_locked:
+            # user-unlock – unabhängig vom aktuellen net-zustand (nach resume kann beides
+            # gesetzt sein, der lock gewinnt bis zum unlock). net danach auf den mode-default
+            # (plan = off), nicht hart auf on
+            a.guardian.user_unlock()  # loggt mit timestamp, only-user-transition
+            a.net = a.mode == "build"
+            self.notify(f"guardian: net lock released by user, tcp {'on' if a.net else 'off'}",
+                       timeout=3, markup=False)
+            self.refresh_sidebar()
+            return
         a.net = not a.net
         self.notify(f"tcp: {'on' if a.net else 'off'}", timeout=2)
+        self.refresh_sidebar()
+
+    def action_toggle_guardian(self):
+        """guardian on/off für diese session (default aus der config, runtime-toggled)."""
+        if isinstance(self.screen, ModalScreen):
+            return
+        g = self.agent.guardian
+        if g is None:
+            self.notify("guardian not configured (guardian: in the global config.yaml)",
+                       severity="warning", timeout=4, markup=False)
+            return
+        g.runtime_off = not g.runtime_off
+        self.notify(f"guardian: {'off' if g.runtime_off else 'on'} for this session",
+                   timeout=2, markup=False)
         self.refresh_sidebar()
 
     def action_toggle_magic(self):
@@ -1011,6 +1053,9 @@ class PyrateApp(App):
         if self.busy:
             self.notify("still running. esc cancels.", severity="warning")
             return
+        if text.split()[:1] == ["/guardian"]:
+            self.guardian_command(text)
+            return
         try:
             prompt = context.expand_skill(text, self.agent.skills)
         except context.SkillError as e:
@@ -1030,6 +1075,36 @@ class PyrateApp(App):
         self.run_worker(partial(self.agent.run, prompt, self.emit_from_thread, self.cancel_event,
                                 images=imgs),
                         thread=True, group="agent", name="agent")
+
+    # ------------------------------------------------------------ /guardian (quarantine view/release)
+
+    def guardian_command(self, text):
+        """/guardian list | /guardian release <hash> – user-only flow: quarantine-files ansehen
+        und freigeben. freigegeben landet der content als normales tool-result im kontext."""
+        parts = text.split()
+        g = self.agent.guardian
+        if g is None or not self.agent.session_id:
+            self.notify("guardian is off (enable in the global config)", severity="warning", markup=False)
+            return
+        if len(parts) >= 2 and parts[1] == "list":
+            # nur echte flags (detector != "none") – unlock/release-zeilen sind kein verdict
+            flags = [f for f in self.db.guardian_list_flags(self.agent.session_id, limit=50)
+                     if f["detector"] != "none"]
+            lines = [f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(f['created_at']))}  "
+                     f"{f['action']:<10} {f['tool']:<24} {f['detector']}/{f['criteria']}  "
+                     f"conf={f['confidence'] if f['confidence'] is not None else '-'}  "
+                     f"{(f['output_hash'] or '-')[:16]}"
+                     for f in flags] or ["(no flags in this session)"]
+            self.chat.mount(Static(Text("guardian flags:\n" + "\n".join(lines)), classes="note"))
+            self.chat.scroll_end(animate=False)
+            return
+        if len(parts) >= 3 and parts[1] == "release":
+            ok = self.agent.release_quarantine(parts[2])
+            self.notify(f"guardian: released {parts[2]}" if ok else f"guardian: no quarantine file for {parts[2]}",
+                        severity="warning" if ok else "error", timeout=5, markup=False)
+            self.refresh_sidebar()
+            return
+        self.notify("usage: /guardian list | /guardian release <hash16>", markup=False)
 
     def action_compact(self):
         if isinstance(self.screen, ModalScreen):
@@ -1169,6 +1244,13 @@ class PyrateApp(App):
             if ev["enabled"]:  # kein match → still, sonst nervt's bei jedem prompt (raw: headless -v)
                 self.notify(f"mcp_magic: enabled {', '.join(ev['enabled'])}", timeout=4, markup=False)
                 self.refresh_sidebar()
+        elif t == "guardian_flag":
+            conf = f", {ev['confidence']}" if ev.get("confidence") is not None else ""
+            self.notify(f"🛡 guardian {ev['action']}: {ev['tool']} flagged {ev['criteria']} "
+                        f"({ev['detector']}{conf}) – hash {ev['hash']}, "
+                        f"release: /guardian release {ev['hash']}", severity="warning", timeout=10,
+                        markup=False)
+            self.refresh_sidebar()
         elif t == "warning":
             await self.mount_chat(Static(Text(f"warning: {ev['warning']}"), classes="warning"))
         elif t == "error":
